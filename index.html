@@ -240,6 +240,31 @@ section{position:relative;z-index:1}
 .ep b{font-family:var(--serif);font-weight:400;font-size:1.25rem;color:var(--cream);text-align:right}
 .ep b em{color:var(--accent2)}
 
+/* ---------- dream car ---------- */
+#car{padding:clamp(60px,10vh,110px) 16px clamp(90px,14vh,140px);text-align:center}
+#car p.sub{font-family:var(--serif);font-style:italic;font-size:clamp(1.05rem,2.6vw,1.3rem);color:var(--muted);max-width:38ch;margin:0 auto}
+.carf{position:relative;width:min(100%,920px);margin:44px auto 0;aspect-ratio:3/2;overflow:hidden;border-radius:6px;
+  box-shadow:0 40px 90px rgba(0,0,0,.6),0 0 0 1px var(--line)}
+.carf img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scale(1.08) translateX(2%);transition:transform 7s cubic-bezier(.2,.7,.2,1)}
+.carf.in img{transform:scale(1) translateX(0)}
+.car-shade{position:absolute;inset:0;background:linear-gradient(0deg,rgba(20,16,15,.72),transparent 42%)}
+.carf figcaption{position:absolute;left:22px;bottom:18px;text-align:left}
+.cf-ey{font-family:var(--sans);font-size:.62rem;letter-spacing:.32em;text-transform:uppercase;color:rgba(244,237,226,.75)}
+.cf-n{font-family:var(--serif);font-weight:300;font-size:clamp(1.6rem,4vw,2.6rem);line-height:1.1;color:#fff;margin-top:4px}
+.cf-n em{font-style:italic;color:#f7c9d6}
+.spec{width:min(100%,920px);margin:20px auto 0;display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:4px}
+.spec div{padding:14px 10px;text-align:center}
+.spec div+div{border-left:1px solid var(--line)}
+.spec span{display:block;font-size:.6rem;letter-spacing:.24em;text-transform:uppercase;color:var(--muted)}
+.spec b{display:block;margin-top:4px;font-family:var(--serif);font-weight:400;font-size:1.15rem;color:var(--cream)}
+.spec b em{color:var(--accent2)}
+@media (max-width:600px){
+  .carf{aspect-ratio:4/5;margin-top:30px}
+  .carf img{object-position:46% 60%}
+  .carf figcaption{left:0;right:0;text-align:center}
+  .spec b{font-size:1rem}
+}
+
 /* ---------- finale ---------- */
 #thanks{min-height:100svh;display:grid;place-items:center;text-align:center;padding:100px 20px max(80px,env(safe-area-inset-bottom));overflow:hidden}
 .th-glow{position:absolute;left:50%;top:50%;width:min(110vw,900px);aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;
@@ -409,6 +434,27 @@ section{position:relative;z-index:1}
     <figcaption><span class="dot"></span>Now watching · <b>Gossip Girl</b></figcaption>
   </figure>
   <div class="ep reveal"><span>Episodes watched together</span><b>∞</b><span>Favourite part</span><b><em>you, next to me</em></b></div>
+</section>
+
+<!-- ================= PART VIII — HER DREAM CAR ================= -->
+<section id="car">
+  <div class="eyebrow reveal">Part VIII</div>
+  <div class="h1 reveal">Her Dream <em>Car</em></div>
+  <div class="rule reveal"></div>
+  <p class="sub reveal">A pink G-Class, the windows down, Spanish music playing — and you in the passenger seat, dancing a little.</p>
+  <figure class="carf reveal">
+    <img src="assets/car.jpg" alt="A pink Mercedes G-Class by a lake" loading="lazy">
+    <div class="car-shade"></div>
+    <figcaption>
+      <div class="cf-ey">One day</div>
+      <div class="cf-n">G&#8209;Class <em>in pink</em></div>
+    </figcaption>
+  </figure>
+  <div class="spec reveal">
+    <div><span>Colour</span><b>Blush pink</b></div>
+    <div><span>Passenger</span><b><em>you</em></b></div>
+    <div><span>Soundtrack</span><b>Spanish, loud</b></div>
+  </div>
 </section>
 
 <!-- ================= FINALE — THANK YOU ================= -->
