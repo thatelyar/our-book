@@ -657,7 +657,9 @@ function build(){
   leaves.forEach((l, i) => { if (i < cur){ l.classList.add('flipped'); if (mode === 'single') l.classList.add('gone'); } });
   restack(); ui();
 }
-function restack(){ leaves.forEach((l, i) => l.style.zIndex = i < cur ? i + 1 : leaves.length * 2 - i); }
+function restack(){ leaves.forEach((l, i) => { l.style.zIndex = i < cur ? i + 1 : leaves.length * 2 - i;
+  /* only keep leaves near the current page in the render tree: 58 stacked 3D layers crash iOS Safari */
+  l.style.display = (i >= cur - 2 && i <= cur + 2) ? '' : 'none'; }); }
 function ui(){
   if (mode === 'spread'){ const s0 = RTL ? 1 : -1, x = cur === 0 ? s0 * PW / 2 : cur >= leaves.length ? -s0 * PW / 2 : 0; book.style.transform = `translateX(${x}px)`; }
   else book.style.transform = '';
@@ -715,10 +717,13 @@ function sound(){
   } catch(e){}
 }
 
-let rt, lastKey = '';
+let rt, lastKey = '', lastW = innerWidth, lastH = innerHeight;
 addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => {
+  /* phone address bar showing/hiding only changes the height a little: ignore it, don't rebuild the whole book */
+  if (innerWidth === lastW && Math.abs(innerHeight - lastH) < 160) return;
+  lastW = innerWidth; lastH = innerHeight;
   const L = computeLayout(), key = L.spread + ':' + L.pw;
-  if (key !== lastKey){ lastKey = key; build(); } }, 200); });
+  if (key !== lastKey){ lastKey = key; build(); } }, 250); });
 document.fonts.ready.then(() => { const L = computeLayout(); lastKey = L.spread + ':' + L.pw; build(); });
 
 /* ---------- film ---------- */
