@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>A letter, a snow globe, and a new year</title>
+<!--
+  A letter, a snow globe, and a new year
+  Generative pixel / ASCII animation: pure HTML + CSS + JavaScript, a single file, no libraries.
+  Every glyph, polygon, snowflake and firework is computed in code on a character grid (180 x 112 cells).
+  Made by @h4mko.dev
+  Timeline (17 s, loops): sealed letter -> opens -> letter dissolves into sparks -> snow globe appears
+  -> shakes -> snow swirls, music notes float, fireworks.  Click / tap anywhere to restart.
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Lora:ital,wght@1,500;1,600&family=Poppins:wght@700&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; background: #030304; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 0.75));
+    height: auto;
+    aspect-ratio: 3 / 4;
+    background: #030304;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1080" height="1440" aria-label="Animated snow globe made of text characters"></canvas>
+<script>
+(function (root) {
+  'use strict';
+  const W = 1080, VH = 1440, CW = 6, CH = 12, C = 180, R = 112, Y0 = 100, N = R * C, DUR = 17, HOLD_AT = 7.05, HOLD = 5;
+  let clock = 0; // real time, for things that keep moving while the letter is held
+  const IS_NODE = typeof window === 'undefined';
+  function makeCanvas(w, h) {
+    if (!IS_NODE) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+    return require('canvas').createCanvas(w, h);
+  }
+  function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  const rnd = mulberry32(11);
+  const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+  function sstep(a, b, x) { const s = clamp((x - a) / (b - a), 0, 1); return s * s * (3 - 2 * s); }
+  const PI = Math.PI, sin = Math.sin, cos = Math.cos, sqrt = Math.sqrt, abs = Math.abs, hypot = Math.hypot;
+
+  // ---------- grid ----------
+  const XG = new Float32Array(N), YG = new Float32Array(N), COLG = new Float32Array(N), ROWG = new Float32Array(N);
+  const N0 = new Float32Array(N), N1 = new Float32Array(N), TEX = new Float32Array(N), STRIPE = new Float32Array(N);
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const i = r * C + c;
+    XG[i] = (c + 0.5) * CW; YG[i] = Y0 + (r + 0.5) * CH; COLG[i] = c; ROWG[i] = r;
+    N0[i] = rnd(); N1[i] = rnd();
+    TEX[i] = 0.5 + 0.5 * sin(0.30 * (c + r)) * sin(0.30 * (c - r));
+    STRIPE[i] = 0.5 + 0.5 * sin(0.8 * (c + r * 0.5));
+  }
+
+  // ---------- glyph atlas ----------
+  const CHARS = ".,:;'`-~+=*<>/\\|()[]{}!?1ilIt7jrxnuvczXYUJCLQ0OZmwqpdbkhao#MW&8%B@$".split('');
+  let ATL, NG;
+  (function () {
+    const cv = makeCanvas(CW, CH), cx = cv.getContext('2d', { willReadFrequently: true });
+    const items = [];
+    cx.font = '10px "DejaVu Sans Mono","Menlo","Consolas","Liberation Mono","Courier New",monospace';
+    cx.textBaseline = 'top'; cx.fillStyle = '#fff';
+    for (const ch of CHARS) {
+      cx.clearRect(0, 0, CW, CH); cx.fillText(ch, 0, 0);
+      const d = cx.getImageData(0, 0, CW, CH).data, a = new Float32Array(CW * CH); let s = 0;
+      for (let k = 0; k < CW * CH; k++) { a[k] = d[4 * k + 3] / 255; s += a[k]; }
+      items.push([s, a]);
+    }
+    items.sort((p, q) => p[0] - q[0]);
+    NG = items.length + 1; ATL = new Float32Array(NG * CW * CH);
+    items.forEach((it, k) => ATL.set(it[1], (k + 1) * CW * CH));
+  })();
+
+  // ---------- layer ----------
+  class Lay {
+    constructor() { this.L = new Float32Array(N); this.col = new Float32Array(N * 3); }
+    px(i, m, L, r, g, b) {
+      if (m <= 0) return; const im = 1 - m, k = 3 * i;
+      this.L[i] = this.L[i] * im + L * m; this.col[k] = this.col[k] * im + r * m; this.col[k + 1] = this.col[k + 1] * im + g * m; this.col[k + 2] = this.col[k + 2] * im + b * m;
+    }
+  }
+
+  // ---------- coverage shapes ----------
+  const covCanvas = makeCanvas(C, R), cctx = covCanvas.getContext('2d', { willReadFrequently: true });
+  const TFM = [1, 540, 0], TFG = [1, 540, 0];
+  function tf(x, y) {
+    if (TFM[0] !== 1) { x = TFM[1] + (x - TFM[1]) * TFM[0]; y = TFM[2] + (y - TFM[2]) * TFM[0]; }
+    if (TFG[0] !== 1) { x = TFG[1] + (x - TFG[1]) * TFG[0]; y = TFG[2] + (y - TFG[2]) * TFG[0]; }
+    return [x, y];
+  }
+  function shapeFrom(minx, miny, maxx, maxy, draw) {
+    const x0 = Math.max(0, Math.floor(minx / CW) - 1), x1 = Math.min(C, Math.ceil(maxx / CW) + 1);
+    const y0 = Math.max(0, Math.floor((miny - Y0) / CH) - 1), y1 = Math.min(R, Math.ceil((maxy - Y0) / CH) + 1);
+    if (x1 <= x0 || y1 <= y0) return null;
+    const w = x1 - x0, h = y1 - y0;
+    cctx.setTransform(1, 0, 0, 1, 0, 0); cctx.clearRect(x0, y0, w, h);
+    cctx.save(); cctx.beginPath(); cctx.rect(x0, y0, w, h); cctx.clip();
+    cctx.setTransform(1 / CW, 0, 0, 1 / CH, 0, -Y0 / CH); cctx.fillStyle = '#fff'; draw(cctx);
+    cctx.restore();
+    const d = cctx.getImageData(x0, y0, w, h).data, a = new Float32Array(w * h);
+    for (let k = 0; k < a.length; k++) a[k] = d[4 * k + 3] / 255;
+    return { x0, y0, w, h, a };
+  }
+  function polyShape(pts) {
+    const p = pts.map(q => tf(q[0], q[1]));
+    let minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
+    for (const q of p) { minx = Math.min(minx, q[0]); maxx = Math.max(maxx, q[0]); miny = Math.min(miny, q[1]); maxy = Math.max(maxy, q[1]); }
+    return shapeFrom(minx, miny, maxx, maxy, c => { c.beginPath(); p.forEach((q, k) => k ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1])); c.closePath(); c.fill(); });
+  }
+  function ellShape(cx, cy, ax, ay, ang) {
+    const c0 = tf(cx, cy), k = TFM[0] * TFG[0], rx = Math.max(2, ax * k), ry = Math.max(2, ay * k), rr = Math.max(rx, ry) + 2;
+    return shapeFrom(c0[0] - rr, c0[1] - rr, c0[0] + rr, c0[1] + rr, c => { c.beginPath(); c.ellipse(c0[0], c0[1], rx, ry, ang * PI / 180, 0, 2 * PI); c.fill(); });
+  }
+  function lineShape(p0, p1, w) {
+    const dx = p1[0] - p0[0], dy = p1[1] - p0[1], L = hypot(dx, dy) || 1, nx = -dy / L * w / 2, ny = dx / L * w / 2;
+    return polyShape([[p0[0] + nx, p0[1] + ny], [p1[0] + nx, p1[1] + ny], [p1[0] - nx, p1[1] - ny], [p0[0] - nx, p0[1] - ny]]);
+  }
+  function putS(lay, S, L, col, alpha, thr, filter) {
+    if (!S) return; thr = thr === undefined ? 0.5 : thr;
+    const Ln = typeof L === 'number', cn = col.length === 3, an = typeof alpha === 'number';
+    for (let yy = 0; yy < S.h; yy++) for (let xx = 0; xx < S.w; xx++) {
+      if (!(S.a[yy * S.w + xx] > thr)) continue;
+      const i = (S.y0 + yy) * C + S.x0 + xx; if (filter && !filter[i]) continue;
+      const m = an ? alpha : alpha[i]; if (m <= 0) continue;
+      const k = cn ? 0 : 3 * i;
+      lay.px(i, m, Ln ? L : L[i], col[k], col[k + 1], col[k + 2]);
+    }
+  }
+  function putPoly(lay, S, L, col, alpha, edgeL, edgeCol) {
+    if (!S) return; edgeL = edgeL === undefined ? 0.95 : edgeL; edgeCol = edgeCol || [1.0, 0.85, 0.5];
+    const Ln = typeof L === 'number', cn = col.length === 3, an = typeof alpha === 'number', w = S.w, h = S.h;
+    for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+      if (!(S.a[yy * w + xx] > 0.5)) continue;
+      let edge = false;
+      for (let dy = -1; dy <= 1 && !edge; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const x2 = xx + dx, y2 = yy + dy;
+        if (x2 < 0 || y2 < 0 || x2 >= w || y2 >= h) { edge = true; break; }
+        if (!(S.a[y2 * w + x2] > 0.5)) { edge = true; break; }
+      }
+      const i = (S.y0 + yy) * C + S.x0 + xx, m = an ? alpha : alpha[i]; if (m <= 0) continue;
+      if (edge) lay.px(i, m, edgeL, edgeCol[0], edgeCol[1], edgeCol[2]);
+      else { const k = cn ? 0 : 3 * i; lay.px(i, m, Ln ? L : L[i], col[k], col[k + 1], col[k + 2]); }
+    }
+  }
+  const small = (lay, S, L, col, A) => putS(lay, S, L, col, A, 0.28);
+
+  // ---------- envelope ----------
+  const E_GOLD = [1.0, 0.82, 0.45], E_CREAM = [1.0, 0.92, 0.78], E_LIN = [0.95, 0.45, 0.58];
+  const paperVis = new Uint8Array(N);
+  function envelope(lay, t) {
+    const cx = 540, cy = 820 + 8 * sin(1.5 * clock), hw = 370, hh = 235;
+    const a = PI * sstep(0, 1, sstep(4.45, 6.1, t));
+    const p = sstep(0, 1, sstep(5.5, 7.0, t));
+    const ea = 1 - sstep(7.3, 8.6, t), pa = 1 - sstep(7.0, 8.3, t), ap = sstep(0.05, 1.1, t);
+    const vt = -1 + 1.25 * cos(a);
+    const Yt = cy + 10 - 520 * p, Yb = Yt + 620, dis = sstep(7.3, 8.5, t);
+    paperVis.fill(0);
+    const crack = sstep(3.9, 4.25, t), split = sstep(4.2, 4.9, t), pulse = 0.92 + 0.08 * sin(t * 5);
+    const sealOn = a < PI / 2 && vt > -0.99 && t < 5.0, sx = cx, sy = cy + vt * hh;
+    for (let i = 0; i < N; i++) {
+      const X = XG[i], Y = YG[i], u = (X - cx) / hw, v = (Y - cy) / hh, au = abs(u), av = abs(v);
+      const vi = N0[i] < ap ? 1 : 0, eav = ea * vi, tex = TEX[i];
+      const inside = au <= 1 && av <= 1;
+      if (inside) lay.px(i, eav, 0.13 + 0.06 * tex, 0.55, 0.12, 0.25);
+      if (a > PI / 2 && vt < -1.01) {
+        if (v <= -1 && v >= vt) {
+          const wl = (v - vt) / (-1 - vt);
+          if (au <= wl) {
+            const edge = (au - wl) > -0.05;
+            if (edge) lay.px(i, eav, 0.95, E_GOLD[0], E_GOLD[1], E_GOLD[2]); else lay.px(i, eav, 0.42 + 0.14 * tex, E_LIN[0], E_LIN[1], E_LIN[2]);
+          }
+        }
+      }
+      if (p > 0.001) {
+        if (abs(X - cx) <= 296 && Y >= Yt && Y <= Yb && Y <= cy + hh - 16) {
+          const key = (Y - Yt) / 620 * 0.55 + N1[i] * 0.45;
+          if (key >= dis * 1.12) {
+            const rim = (abs(abs(X - cx) - 296) < 15) || (abs(Y - Yt) < 14) || (abs(Y - Yb) < 14);
+            let Lp = 0.26 + 0.07 * (ROWG[i] % 3 === 0 ? 1 : 0); if (rim) Lp = 0.92;
+            const c = rim ? E_GOLD : E_CREAM; lay.px(i, 1.0, Lp, c[0], c[1], c[2]); paperVis[i] = 1;
+          }
+        }
+      }
+      const pocket = inside && v >= -au;
+      if (pocket) {
+        const bottom = v >= au; let Lpk = (bottom ? 0.50 : 0.36) + 0.10 * tex;
+        const diag = (abs(v - au) < 0.035) || (abs(v + au) < 0.035), border = ((1 - au) * hw < 15) || ((1 - av) * hh < 15);
+        if (diag) Lpk = 0.86; if (border) Lpk = 0.97;
+        let c = bottom ? [1.0, 0.85, 0.66] : [0.90, 0.74, 0.55]; if (diag || border) c = E_GOLD;
+        lay.px(i, pa * vi, Lpk, c[0], c[1], c[2]);
+        if (pa * vi > 0.5) paperVis[i] = 0;
+      }
+      if (a < PI / 2 && vt > -0.99) {
+        const wlim = 1 - (v + 1) / (vt + 1);
+        if (v >= -1 && v <= vt && au <= wlim) {
+          const edge = (wlim - au) < 0.045, top = (v + 1) * hh < 15;
+          if (edge || top) lay.px(i, eav, 0.98, E_GOLD[0], E_GOLD[1], E_GOLD[2]); else lay.px(i, eav, 0.60 + 0.12 * tex, 1.0, 0.88, 0.70);
+        }
+        if (sealOn) {
+          for (let s = 0; s < 2; s++) {
+            const sg = s === 0 ? -1 : 1, dx = sg * (crack * 3 + split * 46), dy = split * 34;
+            const xx = X - sx - dx, yy = Y - sy - dy, rs = hypot(xx, yy);
+            if (rs > 56) continue;
+            if (!((sg * (xx - 7 * sin(yy * 0.35) * crack)) >= 0)) continue;
+            let Ls = (0.62 + 0.22 * (1 - rs / 56)) * pulse; const ring = rs > 49, hx = xx / 33, hy = -yy / 33 + 0.1;
+            const heart = (Math.pow(hx * hx + hy * hy - 1, 3) - hx * hx * Math.pow(hy, 3)) <= 0;
+            if (heart && !ring) Ls = 0.97; if (ring) Ls = 0.95;
+            let c = (heart && !ring) ? [1.0, 0.72, 0.78] : [0.88, 0.07, 0.17]; if (ring) c = E_GOLD;
+            lay.px(i, (1 - split) * eav, Ls, c[0], c[1], c[2]);
+          }
+        }
+      }
+    }
+    // ---- snow on the letter + santa hat ----
+    const eaV = new Float32Array(N), capA = new Float32Array(N), capk = 1 - sstep(4.5, 5.3, t);
+    for (let i = 0; i < N; i++) { eaV[i] = ea * (N0[i] < ap ? 1 : 0); capA[i] = eaV[i] * capk; }
+    const WHT = [1, 1, 1], ICY = [0.78, 0.90, 1.0];
+    if (ea > 0.01) {
+      if (capk > 0.01) {
+        const xs = []; for (let k = 0; k < 44; k++) xs.push(cx - hw - 8 + (2 * hw - 122) * k / 43);
+        const up = xs.map(x => [x, cy - hh - 6 - 8 * (0.6 + 0.4 * sin(x * 0.045 + 1.0)) - 6 * abs(sin(x * 0.13))]);
+        const dn = xs.slice().reverse().map(x => [x, cy - hh + 12 + 5 * sin(x * 0.09)]);
+        putPoly(lay, polyShape(up.concat(dn)), 0.97, WHT, capA, 0.78, ICY);
+        for (let k = 0; k < 9; k++) { const kx = cx - hw + 20 + (2 * hw - 170) * k / 8; small(lay, ellShape(kx, cy - hh - 10 - 4 * sin(kx * 0.3), 24 + 8 * sin(kx), 11, 0), 0.99, WHT, capA); }
+      }
+      const xb = []; for (let k = 0; k < 46; k++) xb.push(cx - hw - 40 + (2 * hw + 80) * k / 45);
+      const upb = xb.map(x => [x, cy + hh - 6 - 10 * (0.5 + 0.5 * sin(x * 0.04))]);
+      const dnb = xb.slice().reverse().map(x => [x, cy + hh + 34]);
+      putPoly(lay, polyShape(upb.concat(dnb)), 0.98, [0.92, 0.96, 1.0], eaV, 0.72, ICY);
+      const Ax = cx + hw - 52, Ay = cy - hh + 16, ang = (13 + 2.5 * sin(t * 1.7)) * PI / 180, ca = cos(ang), sa = sin(ang);
+      const Hp = pts => pts.map(q => [Ax + q[0] * ca - q[1] * sa, Ay + q[0] * sa + q[1] * ca]);
+      const H1 = q => Hp([q])[0], RDH = [0.90, 0.07, 0.13];
+      const body = [[-74, -4], [74, -4], [68, -46], [56, -92], [44, -132], [20, -162], [-14, -172], [-42, -150], [-60, -104], [-70, -52]];
+      const tipc = [[-14, -172], [30, -178], [78, -160], [112, -128], [126, -98], [98, -102], [66, -124], [26, -138], [-10, -144]];
+      putPoly(lay, polyShape(Hp(body)), 0.52, RDH, eaV, 0.85, [1.0, 0.5, 0.5]);
+      putPoly(lay, polyShape(Hp(tipc)), 0.50, RDH, eaV, 0.85, [1.0, 0.5, 0.5]);
+      small(lay, polyShape(Hp([[30, -14], [52, -14], [38, -110], [24, -134]])), 0.80, [1.0, 0.38, 0.38], eaV);
+      small(lay, polyShape(Hp([[-70, -50], [-50, -50], [-40, -118], [-58, -102]])), 0.28, [0.55, 0.03, 0.08], eaV);
+      const pc = H1([120, -92]); putPoly(lay, ellShape(pc[0], pc[1], 25, 25, 0), 0.98, WHT, eaV, 0.80, ICY);
+      for (const fx of [-60, -30, 0, 30, 60]) { const f = H1([fx, 4]); small(lay, ellShape(f[0], f[1], 22, 17, 0), 0.98, WHT, eaV); }
+      const fb = H1([0, 2]); putPoly(lay, ellShape(fb[0], fb[1], 86, 21, ang * 180 / PI), 0.97, WHT, eaV, 0.80, ICY);
+      for (const fx of [-80, 80]) { const f = H1([fx, 2]); small(lay, ellShape(f[0], f[1], 22, 21, 0), 0.99, WHT, eaV); }
+      for (const [sx, sy, ph] of [[-90, -150, 0.0], [80, -190, 1.7], [140, -60, 3.1]]) {
+        if (sin(t * 4 + ph) > 0.2) { const g = H1([sx, sy]); small(lay, lineShape([g[0] - 14, g[1]], [g[0] + 14, g[1]], 5), 0.99, WHT, eaV); small(lay, lineShape([g[0], g[1] - 18], [g[0], g[1] + 18], 5), 0.99, WHT, eaV); }
+      }
+    }
+    return { cx, cy, Yt, p };
+  }
+
+  // ---------- globe ----------
+  const GP = [540, 760, 0, 1.26];
+  function mulA(A, k) { const o = new Float32Array(N); for (let i = 0; i < N; i++) o[i] = A[i] * k; return o; }
+  function tree(lay, tx, tyb, sc, t, A, flash, seed) {
+    const lc = new Float32Array(N); for (let i = 0; i < N; i++) lc[i] = (0.50 + 0.12 * STRIPE[i]) * flash;
+    for (const [yt, bw, yb] of [[125, 34, 62], [95, 47, 22], [58, 60, 0]]) {
+      putPoly(lay, polyShape([[tx, tyb - yt * sc], [tx - bw * sc, tyb - yb * sc], [tx + bw * sc, tyb - yb * sc]]), lc, [0.12, 0.62, 0.34], A, 0.85, [0.7, 1.0, 0.8]);
+      small(lay, polyShape([[tx - bw * sc * 0.55, tyb - (yb + 0.45 * (yt - yb)) * sc], [tx, tyb - (yb + 0.62 * (yt - yb)) * sc], [tx + bw * sc * 0.55, tyb - (yb + 0.45 * (yt - yb)) * sc]]), 0.92, [1, 1, 1], A);
+    }
+    putPoly(lay, polyShape([[tx, tyb - 125 * sc], [tx - 14 * sc, tyb - 100 * sc], [tx + 14 * sc, tyb - 100 * sc]]), 0.95, [1, 1, 1], A, 0.98, [1, 1, 1]);
+    small(lay, ellShape(tx, tyb - 130 * sc, 8, 8, 0), 1.0, [1.0, 0.9, 0.4], A);
+    const lights = [[-14, -75], [18, -48], [-28, -22], [8, -104], [30, -18], [-6, -50]], cols = [[1, 0.8, 0.3], [1, 0.4, 0.5], [0.5, 0.8, 1], [1, 0.9, 0.5]];
+    lights.forEach((q, i) => { if (sin(t * 4 + i * 1.9 + seed) > -0.35) small(lay, ellShape(tx + q[0] * sc, tyb + q[1] * sc, 6, 6, 0), 0.98, cols[i % 4], A); });
+  }
+
+  function globeLayers(lay, t) {
+    const ap = sstep(8.3, 9.6, t); GP[2] = ap; if (ap <= 0) return;
+    const GS = GP[3], flash = 1 + 0.7 * (1 - ap);
+    const shake = sstep(9.9, 10.2, t) * (1 - sstep(10.2, 11.6, t));
+    const cx = 540 + 6 * sin(t * 38) * shake, cy = 745 + 4 * sin(t * 1.5) + 4 * sin(t * 31 + 1) * shake;
+    GP[0] = cx; GP[1] = cy;
+    const Rg = 270; TFG[0] = GS; TFG[1] = cx; TFG[2] = cy; TFM[0] = 1;
+    const A = new Float32Array(N), X = new Float32Array(N), Y = new Float32Array(N), dist = new Float32Array(N), ang = new Float32Array(N), inside = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      A[i] = N0[i] < ap ? 1 : 0; X[i] = cx + (XG[i] - cx) / GS; Y[i] = cy + (YG[i] - cy) / GS;
+      dist[i] = hypot(X[i] - cx, Y[i] - cy); ang[i] = Math.atan2(Y[i] - cy, X[i] - cx); inside[i] = dist[i] < Rg ? 1 : 0;
+    }
+    const GOLD = [1.0, 0.82, 0.42], GOLDH = [1, 0.95, 0.7], RED = [0.78, 0.08, 0.16];
+    const th = t * 1.6 * sstep(10.2, 11.2, t);
+    const A08 = mulA(A, 0.8);
+    const sh = ellShape(cx, cy + 438, 300, 24, 0); putS(lay, sh, 0.14 * flash, [0.45, 0.25, 0.7], A08, 0.3);
+    // base
+    putPoly(lay, polyShape([[cx - 150, cy + 228], [cx + 150, cy + 228], [cx + 164, cy + 270], [cx - 164, cy + 270]]), 0.80 * flash, GOLD, A, 1.0, GOLDH);
+    const Lm = new Float32Array(N), cm = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const emb = (sin(0.55 * COLG[i]) * sin(0.95 * ROWG[i])) > 0.62 ? 1 : 0;
+      Lm[i] = (0.34 + 0.12 * STRIPE[i] + 0.30 * emb) * flash;
+      if (emb) { cm[3 * i] = GOLD[0] * 0.9; cm[3 * i + 1] = GOLD[1] * 0.9; cm[3 * i + 2] = GOLD[2] * 0.9; } else { cm[3 * i] = RED[0]; cm[3 * i + 1] = RED[1]; cm[3 * i + 2] = RED[2]; }
+    }
+    putPoly(lay, polyShape([[cx - 178, cy + 270], [cx + 178, cy + 270], [cx + 238, cy + 402], [cx - 238, cy + 402]]), Lm, cm, A, 0.9);
+    for (const [ya, yb, w0, w1] of [[298, 312, 190, 196], [376, 390, 227, 233]])
+      putPoly(lay, polyShape([[cx - w0, cy + ya], [cx + w0, cy + ya], [cx + w1, cy + yb], [cx - w1, cy + yb]]), 0.85 * flash, GOLD, A, 1.0, GOLDH);
+    putPoly(lay, polyShape([[cx - 238, cy + 402], [cx + 238, cy + 402], [cx + 256, cy + 430], [cx - 256, cy + 430]]), 0.62 * flash, [GOLD[0] * 0.8, GOLD[1] * 0.8, GOLD[2] * 0.8], A, 0.95, GOLDH);
+    putPoly(lay, polyShape([[cx - 92, cy + 318], [cx + 92, cy + 318], [cx + 92, cy + 372], [cx - 92, cy + 372]]), 0.82 * flash, GOLD, A, 1.0, GOLDH);
+    small(lay, polyShape([[cx - 80, cy + 326], [cx + 80, cy + 326], [cx + 80, cy + 364], [cx - 80, cy + 364]]), 0.88 * flash, [1.0, 0.9, 0.55], A);
+    for (const sg of [-1, 1]) {
+      const hx = cx + sg * 138, hy = cy + 252;
+      for (const la of [-28, 28]) putPoly(lay, ellShape(hx + sg * 14, hy + (la / 28) * 8, 34, 11, sg * la), 0.55 * flash, [0.10, 0.60, 0.30], A, 0.9, [0.7, 1.0, 0.8]);
+      for (const [bx, by] of [[-6, 0], [6, -4], [2, 8]]) small(lay, ellShape(hx + bx, hy + by, 8, 8, 0), 0.8 * flash, [0.95, 0.1, 0.2], A);
+    }
+    putPoly(lay, ellShape(cx + 212, cy + 345, 17, 17, 0), 0.82 * flash, GOLD, A, 1.0, GOLDH);
+    const ka = t * 3.0, kp = [cx + 212 + 46 * cos(ka), cy + 345 + 18 * sin(ka)];
+    small(lay, lineShape([cx + 212, cy + 345], kp, 10), 0.88, GOLD, A);
+    small(lay, ellShape(kp[0], kp[1], 11, 11, 0), 0.98, GOLDH, A);
+    // sky
+    const mx = cx + 125, my = cy - 150;
+    for (let i = 0; i < N; i++) {
+      if (!inside[i]) continue;
+      const v = clamp((Y[i] - (cy - Rg)) / (2 * Rg), 0, 1);
+      const twk = 0.6 + 0.4 * sin(t * 3 + COLG[i] * 1.7 + ROWG[i]);
+      const stars = N1[i] > 0.968 ? 0.55 * twk : 0;
+      const hal = Math.exp(-Math.pow(hypot(X[i] - mx, Y[i] - my) / 62, 2)) * 0.30;
+      const aur = Math.exp(-Math.pow((Y[i] - (cy - 120 + 28 * sin(X[i] * 0.014 + t * 0.7))) / 30, 2)) * (0.7 + 0.3 * sin(X[i] * 0.03 + t));
+      const Lb = (0.13 + 0.12 * (1 - dist[i] / Rg) + stars + hal + 0.30 * aur) * flash;
+      const aw = clamp(aur * 2.4, 0, 0.9);
+      const r0 = 0.12 * (1 - v) + 0.62 * v, g0 = 0.30 * (1 - v) + 0.36 * v, b0 = 0.98 * (1 - v) + 0.88 * v;
+      lay.px(i, A[i], Lb, r0 * (1 - aw) + 0.35 * aw, g0 * (1 - aw) + 1.0 * aw, b0 * (1 - aw) + 0.72 * aw);
+    }
+    const ml = new Float32Array(N); for (let i = 0; i < N; i++) ml[i] = 0.96 - 0.12 * ((sin(0.7 * COLG[i]) * sin(1.3 * ROWG[i])) > 0.5 ? 1 : 0);
+    putPoly(lay, ellShape(mx, my, 31, 31, 0), ml, [1.0, 0.97, 0.86], A, 1.0, [1, 1, 0.95]);
+    const mtL = new Float32Array(N); for (let i = 0; i < N; i++) mtL[i] = (0.32 + 0.10 * STRIPE[i]) * flash;
+    putS(lay, polyShape([[cx - 272, cy + 125], [cx - 215, cy + 40], [cx - 165, cy + 82], [cx - 95, cy - 20], [cx - 35, cy + 62], [cx + 40, cy - 6], [cx + 105, cy + 66], [cx + 175, cy + 8], [cx + 272, cy + 90], [cx + 272, cy + 150], [cx - 272, cy + 150]]), mtL, [0.50, 0.62, 0.98], A, 0.5, inside);
+    for (const [px, py] of [[-95, -20], [40, -6], [175, 8], [-215, 40]]) small(lay, polyShape([[cx + px, cy + py], [cx + px - 22, cy + py + 30], [cx + px + 22, cy + py + 30]]), 0.9, [1, 1, 1], A);
+    for (let i = 0; i < N; i++) {
+      if (!inside[i]) continue;
+      const gl = cy + 130 - 45 * clamp(1 - Math.pow((X[i] - cx) / 235, 2), 0, 1);
+      if (Y[i] >= gl) lay.px(i, A[i], (0.76 + 0.12 * N1[i]) * flash, 0.93, 0.97, 1.0);
+    }
+    // cottage
+    const kx = cx + 138;
+    putPoly(lay, polyShape([[kx - 46, cy + 52], [kx + 46, cy + 52], [kx + 46, cy + 106], [kx - 46, cy + 106]]), (() => { const o = new Float32Array(N); for (let i = 0; i < N; i++) o[i] = (0.50 + 0.08 * STRIPE[i]) * flash; return o; })(), [0.78, 0.48, 0.26], A, 0.7, [1.0, 0.8, 0.5]);
+    putPoly(lay, polyShape([[kx - 60, cy + 54], [kx + 60, cy + 54], [kx, cy + 8]]), 0.92, [1, 1, 1], A, 0.98, [0.8, 0.9, 1.0]);
+    putPoly(lay, polyShape([[kx + 22, cy + 34], [kx + 38, cy + 34], [kx + 38, cy + 14], [kx + 22, cy + 14]]), 0.45, [0.55, 0.3, 0.2], A, 0.7, [1, 0.7, 0.5]);
+    const wf = 0.92 + 0.08 * sin(t * 9);
+    for (const wx of [-24, 14]) small(lay, polyShape([[kx + wx, cy + 68], [kx + wx + 18, cy + 68], [kx + wx + 18, cy + 88], [kx + wx, cy + 88]]), 0.98 * wf, [1.0, 0.86, 0.38], A);
+    small(lay, polyShape([[kx - 5, cy + 106], [kx + 5, cy + 106], [kx + 5, cy + 88], [kx - 5, cy + 88]]), 0.4, [0.4, 0.22, 0.12], A);
+    tree(lay, cx - 172, cy + 114, 1.0, t, A, flash, 0.0);
+    tree(lay, cx - 100, cy + 104, 0.62, t, A, flash, 2.0);
+    tree(lay, cx + 218, cy + 112, 0.55, t, A, flash, 4.0);
+    // turntable
+    putPoly(lay, ellShape(cx, cy + 92, 106, 16, 0), 0.78 * flash, [0.88, 0.90, 0.98], A, 0.95, [1, 1, 1]);
+    for (let k = 0; k < 6; k++) { const ph = th + k * PI / 3; if (cos(ph) > 0) small(lay, ellShape(cx + 90 * sin(ph), cy + 94 + 7 * cos(ph), 9, 6, 0), 0.98, GOLD, A); }
+    // snowman
+    const SS = 1.15, ox = cx - 18; TFM[0] = SS; TFM[1] = ox; TFM[2] = cy + 100;
+    const fl2 = flash * 1.3, WH = [0.93, 0.97, 1.0];
+    for (const [bx, by, r] of [[ox, cy + 35, 58], [ox, cy - 54, 43], [ox, cy - 118, 31]]) {
+      const cv = ellShape(bx, by, r, r, 0), Ls = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const XT = ox + (X[i] - ox) / SS, YT = (cy + 100) + (Y[i] - (cy + 100)) / SS, dxn = (XT - bx) / r, dyn = (YT - by) / r;
+        Ls[i] = clamp(0.70 + 0.30 * (-0.5 * dxn - 0.6 * dyn), 0.45, 1.0);
+      }
+      putPoly(lay, cv, Ls, WH, A, 0.78, [0.7, 0.85, 1.0]);
+    }
+    const c_ = cos(th), s_ = sin(th), RD = [0.95, 0.12, 0.2], HAT = [0.18, 0.18, 0.26];
+    for (const sg of [-1, 1]) small(lay, lineShape([ox + sg * 30, cy - 62], [ox + sg * (30 + 80 * abs(c_)), cy - 98 - 8 * sg * s_], 7), 0.55, [0.60, 0.38, 0.16], A);
+    putPoly(lay, ellShape(ox, cy - 92, 38, 10, 0), 0.72 * fl2, RD, A, 0.9, [1, 0.6, 0.6]);
+    const tx0 = ox + 26 * sin(th + 1.0), sw = 10 * sin(t * 3);
+    putPoly(lay, polyShape([[tx0 - 8, cy - 90], [tx0 + 10, cy - 90], [tx0 + 14 + sw, cy - 40], [tx0 - 4 + sw, cy - 40]]), 0.68 * fl2, RD, A, 0.9, [1, 0.6, 0.6]);
+    putPoly(lay, ellShape(ox, cy - 146, 44, 8, 0), 0.30, HAT, A, 0.55, [0.8, 0.8, 1.0]);
+    putPoly(lay, polyShape([[ox - 27, cy - 146], [ox + 27, cy - 146], [ox + 25, cy - 200], [ox - 25, cy - 200]]), 0.30, HAT, A, 0.55, [0.8, 0.8, 1.0]);
+    small(lay, polyShape([[ox - 26, cy - 158], [ox + 26, cy - 158], [ox + 26, cy - 170], [ox - 26, cy - 170]]), 0.75, RD, A);
+    if (c_ > -0.15) {
+      for (const ex of [-10, 10]) small(lay, ellShape(ox + ex * Math.max(c_, 0.3) + 24 * s_, cy - 124, 6, 8, 0), 0.30, [0.1, 0.1, 0.15], A);
+      const n0 = ox + 24 * s_, sgn = s_ >= 0 ? 1 : -1;
+      small(lay, polyShape([[n0, cy - 120], [n0, cy - 108], [n0 + sgn * (10 + 24 * abs(s_)), cy - 114]]), 0.78, [1.0, 0.55, 0.12], A);
+    }
+    if (c_ > 0.1) for (const by of [-76, -54, -32]) small(lay, ellShape(ox + 30 * s_, cy + by, 7, 9, 0), 0.30, [0.1, 0.1, 0.15], A);
+    TFM[0] = 1;
+    // glass
+    const pul = 0.85 + 0.15 * sin(t * 1.3);
+    for (let i = 0; i < N; i++) {
+      const d = dist[i], an = ang[i], a = A[i];
+      if (abs(d - Rg) < 8) lay.px(i, a, 0.82, 0.82, 0.94, 1.0);
+      if (abs(d - (Rg - 15)) < 3.5) lay.px(i, a, 0.36, 0.7, 0.88, 1.0);
+      if (abs(d - (Rg - 32)) < 10 && an > -2.9 && an < -1.85) lay.px(i, a, 0.98 * pul, 1, 1, 1);
+      if (abs(d - (Rg - 50)) < 4 && an > -2.6 && an < -2.1) lay.px(i, a, 0.7, 0.9, 0.97, 1.0);
+    }
+    small(lay, ellShape(cx - 168, cy - 172, 12, 22, 40), 0.99, [1, 1, 1], A);
+    small(lay, ellShape(cx - 190, cy - 130, 6, 10, 40), 0.9, [1, 1, 1], A);
+    for (let i = 0; i < N; i++) {
+      const d = dist[i], an = ang[i], a = A[i];
+      if (abs(d - (Rg - 20)) < 7 && an > 0.45 && an < 1.15) lay.px(i, a, 0.55, 0.8, 0.92, 1.0);
+      if (abs(d - (Rg - 9)) < 9 && an > 1.8 && an < 2.7) lay.px(i, a, 0.55 * pul, 1.0, 0.82, 0.5);
+    }
+    if (0.5 + 0.5 * sin(t * 2.2) > 0.5) {
+      const gx = cx + 190, gy = cy - 190;
+      small(lay, lineShape([gx - 22, gy], [gx + 22, gy], 5), 0.98, [1, 1, 1], A);
+      small(lay, lineShape([gx, gy - 30], [gx, gy + 30], 5), 0.98, [1, 1, 1], A);
+    }
+    TFG[0] = 1;
+  }
+
+  // ---------- ascii render ----------
+  const artCanvas = makeCanvas(C * CW, R * CH), artCtx = artCanvas.getContext('2d', { willReadFrequently: true });
+  const artImg = artCtx.createImageData(C * CW, R * CH), artD = artImg.data;
+  function hash(i, f) { let h = (i * 374761393 + f * 668265263) | 0; h = (h ^ (h >>> 13)) * 1274126177 | 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+  function renderAscii(lay, t) {
+    artD.fill(0);
+    const f = Math.floor(t * 15), RW = C * CW;
+    for (let i = 0; i < N; i++) {
+      const L = lay.L[i]; if (L < 0.035) continue;
+      const Lf = L * (1 + 0.07 * (hash(i, f) - 0.5));
+      const idx = clamp(Math.floor(clamp(Lf, 0, 1) * (NG - 1)), 0, NG - 1); if (idx === 0) continue;
+      const gain = clamp(0.5 + L * 0.9, 0, 1.4) * 255, r = lay.col[3 * i] * gain, g = lay.col[3 * i + 1] * gain, b = lay.col[3 * i + 2] * gain;
+      const cx = (i % C) * CW, cy = Math.floor(i / C) * CH, ao = idx * CW * CH;
+      for (let yy = 0; yy < CH; yy++) for (let xx = 0; xx < CW; xx++) {
+        const al = ATL[ao + yy * CW + xx]; if (al <= 0) continue;
+        const o = ((cy + yy) * RW + cx + xx) * 4;
+        artD[o] = r * al; artD[o + 1] = g * al; artD[o + 2] = b * al; artD[o + 3] = 255;
+      }
+    }
+  }
+  // paper text
+  let PAPER = new Float32Array(592 * 620);
+  function makePaper() {
+    const cv = makeCanvas(592, 620), c = cv.getContext('2d', { willReadFrequently: true });
+    c.clearRect(0, 0, 592, 620); c.fillStyle = '#fff'; c.textBaseline = 'top';
+    const f1 = 'italic 600 50px Lora, Georgia, "Times New Roman", serif', f2 = 'italic 500 38px Lora, Georgia, "Times New Roman", serif';
+    const lines = [['My dear Arghavan,', f1, 62, true], ['I would be so happy', f2, 160, false], ['if you would spend', f2, 218, false], ['Christmas Eve', f1, 282, false], ['with me.', f1, 348, false]];
+    for (const [s, f, y, left] of lines) { c.font = f; const w = c.measureText(s).width; c.fillText(s, left ? 50 : (592 - Math.min(w, 492)) / 2, y, 492); }
+    c.beginPath();
+    for (let k = 0; k <= 360; k += 6) { const tt = k * PI / 180, xh = 16 * Math.pow(sin(tt), 3), yh = 13 * cos(tt) - 5 * cos(2 * tt) - 2 * cos(3 * tt) - cos(4 * tt); const px = 296 + xh * 20 / 16 * 1.4, py = 510 - yh * 20 / 16 * 1.4; k ? c.lineTo(px, py) : c.moveTo(px, py); }
+    c.closePath(); c.fill();
+    const d = c.getImageData(0, 0, 592, 620).data; for (let k = 0; k < PAPER.length; k++) PAPER[k] = d[4 * k + 3] / 255;
+  }
+  function paperOverlay(env) {
+    if (env.p <= 0.001) return;
+    const x0 = Math.floor(env.cx - 296), y0 = Math.floor(env.Yt), RW = C * CW;
+    const ys0 = Math.max(y0, Y0), ys1 = Math.min(y0 + 620, Y0 + R * CH);
+    for (let y = ys0; y < ys1; y++) {
+      const row = Math.floor((y - Y0) / CH);
+      for (let xx = 0; xx < 592; xx++) {
+        const x = x0 + xx; if (x < 0 || x >= RW) continue;
+        if (!paperVis[row * C + Math.floor(x / CW)]) continue;
+        const a = PAPER[(y - y0) * 592 + xx] * 0.9; if (a <= 0) continue;
+        const o = ((y - Y0) * RW + x) * 4;
+        artD[o] = artD[o] * (1 - a) + 255 * a; artD[o + 1] = artD[o + 1] * (1 - a) + 204 * a; artD[o + 2] = artD[o + 2] * (1 - a) + 214 * a; artD[o + 3] = 255;
+      }
+    }
+  }
+
+  // ---------- particles ----------
+  const arr = (n, f) => Array.from({ length: n }, f);
+  const STAR = arr(220, () => [rnd() * W, rnd() * VH, rnd() * 6.28, 0.5 + rnd() * 2.5, 0.15 + rnd() * 0.5]);
+  const DUST = arr(90, () => [rnd() * W, rnd() * 1500, 8 + rnd() * 22, rnd() * 6.28, 0.15 + rnd() * 0.35]);
+  const SPA = arr(130, () => [rnd() * 6.28, 140 + rnd() * 420, 0.6 + rnd() * 0.8]);
+  const MOTE = arr(420, () => { const x = 540 + (rnd() - 0.5) * 592, y = 310 + rnd() * 560, ord = ((y - 310) / 560) * 0.6 + rnd() * 0.4; return [x, y, 7.3 + 1.4 * ord, 1.1 + rnd() * 0.6, rnd() * 6.28]; });
+  const SNOW = arr(170, () => [rnd() * W, rnd() * 2000, 40 + rnd() * 80, 0.35 + rnd() * 0.55, rnd() * 6.28, 10 + rnd() * 30, rnd() < 0.3 ? 1 : 0]);
+  const SN2 = arr(480, () => [rnd() * W, rnd() * 1900, 50 + rnd() * 130, rnd(), rnd() * 6.28, 15 + rnd() * 40, 0.5 + rnd() * 0.5]);
+  const SN3 = arr(180, () => [300 + rnd() * 480, 440 + rnd() * 150, 4.4 + rnd() * 2.8, 40 + rnd() * 70, rnd() * 6.28, 3.4 + rnd() * 1.4, rnd()]);
+  const INP = arr(420, () => [rnd() * 2 - 1, rnd(), 0.06 + rnd() * 0.10, rnd() * 6.28, rnd()]);
+  const SPK = arr(150, () => [540 + (rnd() - 0.5) * 330, rnd(), 0.25 + rnd() * 0.45, rnd() * 6.28, 0.4 + rnd() * 0.6]);
+  const FWA = arr(80, () => rnd() * 6.28 + rnd() * 0.2), FWS = arr(80, () => 170 + Math.pow(rnd(), 0.6) * 340);
+  const FIREWORKS = [[12.0, 300, 330, [1.0, 0.82, 0.45]], [13.1, 790, 260, [1.0, 0.55, 0.75]], [14.2, 520, 170, [0.6, 0.85, 1.0]], [15.4, 230, 620, [1.0, 0.95, 0.8]]];
+  const GOLDC = [1.0, 0.82, 0.45], PINKC = [1.0, 0.55, 0.7], WHITEC = [1, 1, 0.95];
+  // "for Arghavan" falling like snowflakes: 18 words spread over 6 columns
+  const NAMES = arr(18, (_, i) => [(i % 6 + 0.5) * W / 6 + (rnd() - 0.5) * 70, i * 1560 / 18 + rnd() * 50, 45 + rnd() * 45, 20 + Math.floor(rnd() * 17), rnd() * 6.28, i % 3]);
+  function names(t) {
+    const ks = sstep(0.3, 2.5, t); if (ks <= 0) return;
+    const reading = sstep(5.4, 6.2, t) * (1 - sstep(7.6, 8.6, t)); // dim them over the open letter
+    ctx.save(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    for (const [x0, y0, sp, size, ph, tint] of NAMES) {
+      const y = (y0 + sp * clock) % 1560 - 60, x = x0 + 28 * sin(clock * 0.7 + ph);
+      const onLetter = x > 170 && x < 910 && y > 280 && y < 1080 ? reading : 0;
+      ctx.globalAlpha = (0.35 + (size - 20) / 16 * 0.5) * ks * (1 - 0.92 * onLetter);
+      ctx.fillStyle = tint === 0 ? 'rgb(255,170,195)' : tint === 1 ? 'rgb(215,232,255)' : 'rgb(255,255,255)';
+      ctx.font = 'italic 600 ' + size + 'px Lora, Georgia, "Times New Roman", serif';
+      ctx.save(); ctx.translate(x, y); ctx.rotate(0.16 * sin(clock * 0.9 + ph)); ctx.fillText('for Arghavan', 0, 0); ctx.restore();
+    }
+    ctx.restore();
+  }
+  let ctx;
+  function rgb(c, k) { return 'rgb(' + clamp(Math.round(c[0] * k * 255), 0, 255) + ',' + clamp(Math.round(c[1] * k * 255), 0, 255) + ',' + clamp(Math.round(c[2] * k * 255), 0, 255) + ')'; }
+  function dot(x, y, r, c, k) {
+    if (x < -5 || x > W + 5 || y < -5 || y > VH + 5) return; if (Math.max(c[0], c[1], c[2]) * k < 0.01) return;
+    ctx.fillStyle = rgb(c, k); x = Math.floor(x); y = Math.floor(y);
+    if (r <= 0) ctx.fillRect(x, y, 1, 1);
+    else if (r === 1) { ctx.fillRect(x - 1, y, 3, 1); ctx.fillRect(x, y - 1, 1, 3); }
+    else { ctx.fillRect(x - 2, y - 1, 5, 3); ctx.fillRect(x - 1, y - 2, 3, 5); }
+  }
+  function particles(t) {
+    for (const [x, y, ph, sp, b] of STAR) { const v = b * (0.55 + 0.45 * sin(clock * sp + ph)); dot(x, y, b < 0.45 ? 0 : 1, [1, 1, 1.05], v); }
+    for (const [x, y0, sp, ph, b] of DUST) { const yy = (((y0 - sp * clock) % 1700) + 1700) % 1700 - 120; dot(x + 18 * sin(clock * 0.6 + ph), yy, 1, PINKC, b * (0.6 + 0.4 * sin(clock * 1.3 + ph))); }
+    const ts = t - 4.15;
+    if (ts > 0 && ts < 1.6) SPA.forEach(([a, sp, life], i) => { if (ts > life) return; const f = 1 - ts / life; dot(540 + cos(a) * sp * ts, 880 + sin(a) * sp * ts + 380 * ts * ts, i % 3 === 0 ? 2 : 1, i % 2 ? GOLDC : PINKC, f * 1.2); });
+    if (t > 7.3 && t < 10.6) MOTE.forEach(([mx, my, t0, dur, ph], i) => {
+      const e = (t - t0) / dur; if (e < 0 || e > 1) return; const ee = e * e * (3 - 2 * e);
+      const x = mx + (540 - mx) * ee + sin(ph + e * 5) * 60 * sin(PI * e), y = my + (760 - my) * ee - 90 * sin(PI * e), f = Math.pow(sin(PI * e), 0.6);
+      dot(x, y, i % 4 === 0 ? 2 : 1, i % 3 === 0 ? GOLDC : PINKC, f * 1.1);
+    });
+    const ks = sstep(0.3, 2.5, t);
+    for (const [x0, y0, sp, b, ph, sw, big] of SNOW) { const y = (y0 + sp * clock) % 2000 - 60, x = (((x0 + sw * sin(clock * 0.8 + ph) + 12 * clock) % W) + W) % W; dot(x, y, big ? 2 : 1, [0.80, 0.90, 1.0], Math.min(1, b * 1.4) * ks); }
+    const k2 = sstep(4.2, 5.8, t) * (1 - 0.40 * sstep(9.5, 12.5, t));
+    if (k2 > 0.01) {
+      for (const [x0, y0, sp, sz, ph, sw, b] of SN2) {
+        const y = (y0 + sp * clock) % 1900 - 40, x = (((x0 + sw * sin(clock * 0.9 + ph) + 0.12 * sp * clock) % W) + W) % W;
+        const tw = 0.75 + 0.25 * sin(clock * 3 + ph * 5), kk = Math.min(1, b * tw * 1.5) * k2;
+        if (sz > 0.9 && y > -8 && y < VH + 8) { ctx.fillStyle = rgb([0.92, 0.96, 1.0], kk * 0.20); ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * PI); ctx.fill(); }
+        dot(x, y, sz < 0.45 ? 1 : 2, [0.92, 0.96, 1.0], kk);
+      }
+      for (const [x0, y0, t0, vy, ph, life, b] of SN3) {
+        const te = t - t0; if (te < 0 || te > life) continue;
+        const f = Math.min(1, te / 0.4) * Math.min(1, (life - te) / 0.8);
+        dot(x0 + 30 * sin(te * 1.2 + ph) + 14 * te, y0 + vy * te + 6 * te * te, b > 0.7 ? 2 : 1, [1, 1, 1], f);
+      }
+    }
+    if (GP[2] > 0.02) {
+      const gcx = GP[0], gcy = GP[1], GSc = GP[3], sw_ = sstep(10.0, 10.5, t) * (1 - sstep(11.5, 14.0, t)), kin = GP[2];
+      for (const [x0, y0, sp, ph, sz] of INP) {
+        const fall = (y0 + t * sp * (0.5 + 0.5 * (1 - sw_))) % 1.0;
+        const y = gcy + GSc * (-235 + fall * 470) - sw_ * GSc * (200 * abs(sin(t * 2.1 + ph)) - 60), dy = y - gcy;
+        const half = sqrt(Math.max(Math.pow(270 * GSc, 2) - dy * dy, 0)) - 16;
+        let x = gcx + x0 * half * 0.92 + sw_ * 80 * sin(t * 3.2 + ph) + 14 * sin(t * 1.6 + ph);
+        x = gcx + Math.max(-half, Math.min(half, x - gcx));
+        if (abs(dy) > 262 * GSc) continue;
+        dot(x, y, sz > 0.6 ? 2 : 1, [1, 1, 1], Math.min(1, 0.75 + 0.4 * sz) * kin);
+      }
+    }
+    if (t > 10.6) {
+      const k = sstep(10.6, 11.8, t);
+      for (const [x0, ph0, sp, ph, b] of SPK) { const fr = (ph0 + (t - 10.6) * sp * 0.5) % 1.0; dot(x0 + 26 * sin(t * 1.5 + ph) + fr * 40, 700 - fr * 620, 1, Math.floor(ph * 10) % 2 ? GOLDC : WHITEC, Math.pow(1 - fr, 0.9) * b * k * 1.3); }
+    }
+    for (const [t0, fx, fy, col] of FIREWORKS) {
+      const te = t - t0; if (te < 0 || te > 1.9) continue;
+      if (te < 0.12) { ctx.fillStyle = rgb(col, (1 - te / 0.12) * 0.9); ctx.beginPath(); ctx.arc(fx, fy, 10 + te * 200, 0, 2 * PI); ctx.fill(); }
+      for (let i = 0; i < 80; i++) for (let tr = 0; tr < 3; tr++) {
+        const tt = te - 0.035 * tr; if (tt < 0) continue;
+        const d = FWS[i] * (1 - Math.exp(-2.4 * tt)) / 2.4, x = fx + cos(FWA[i]) * d, y = fy + sin(FWA[i]) * d + 70 * tt * tt;
+        const f = Math.pow(Math.max(0, 1 - te / 1.9), 1.2) * (1 - 0.3 * tr);
+        dot(x, y, (i % 4 && tr) ? 1 : tr === 0 ? 2 : 1, col, f * 1.2);
+      }
+    }
+  }
+  function notes(t) {
+    if (t <= 10.4) return;
+    ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = '64px "DejaVu Sans","Segoe UI Symbol","Apple Symbols","Noto Sans Symbols",sans-serif';
+    for (let i = 0; i < 7; i++) {
+      const p = (t - 10.5 - i * 0.62) / 3.4; if (!(p > 0 && p < 1)) continue;
+      const side = i % 2 === 0 ? 1 : -1, x = GP[0] + side * GP[3] * (225 + 30 * sin(p * 6 + i)) - 20, y = GP[1] + GP[3] * 150 - p * 470 * 1.0;
+      const a = Math.min(1, Math.pow(sin(PI * p), 0.7) * 1.1), c = i % 2 === 0 ? GOLDC : [1.0, 0.6, 0.78];
+      ctx.globalAlpha = a; ctx.fillStyle = rgb(c, 1); ctx.fillText(i % 2 === 0 ? '\u266a' : '\u266b', x, y);
+    }
+    ctx.restore();
+  }
+  // ---------- main canvas ----------
+  let main, g8, g3, mainCtx, g8c, g3c;
+  function init(canvas) {
+    main = canvas || makeCanvas(W, VH); mainCtx = main.getContext('2d'); ctx = mainCtx;
+    g8 = makeCanvas(W / 8, VH / 8); g8c = g8.getContext('2d'); g3 = makeCanvas(W / 3, VH / 3); g3c = g3.getContext('2d');
+    makePaper();
+    if (!IS_NODE && document.fonts && document.fonts.load) {
+      Promise.all([document.fonts.load('italic 600 50px Lora'), document.fonts.load('italic 500 38px Lora'), document.fonts.load('700 46px Poppins')]).then(makePaper).catch(() => { });
+    }
+    return main;
+  }
+  function render(t) {
+    ctx = mainCtx; const c = ctx;
+    const lay = new Lay(); const env = envelope(lay, t); globeLayers(lay, t);
+    renderAscii(lay, t); paperOverlay(env); artCtx.putImageData(artImg, 0, 0);
+    c.globalAlpha = 1; c.globalCompositeOperation = 'source-over'; c.fillStyle = 'rgb(3,3,4)'; c.fillRect(0, 0, W, VH);
+    c.globalCompositeOperation = 'lighter'; c.drawImage(artCanvas, 0, Y0); c.globalCompositeOperation = 'source-over';
+    if (GP[2] > 0.5) {
+      c.save(); c.font = 'italic 600 40px Lora, Georgia, "Times New Roman", serif'; c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.globalAlpha = 0.96; c.fillStyle = 'rgb(252,222,150)'; c.fillRect(GP[0] - 112, GP[1] + 345 * GP[3] - 30, 224, 56); // solid gold plate so the name stays readable
+      c.globalAlpha = 1; c.fillStyle = 'rgb(115,10,26)'; c.fillText('for Arghavan', GP[0], GP[1] + 345 * GP[3] - 3, 196); c.restore();
+    }
+    particles(t); names(t); notes(t);
+    c.globalCompositeOperation = 'lighter';
+    const gl = sstep(8.4, 9.4, t) * (1 - sstep(9.4, 10.8, t)) + 0.35 * sstep(10.6, 11.8, t);
+    c.globalCompositeOperation = 'source-over';
+    return c;
+  }
+  // simpler gaussian glows (kept separate for clarity)
+  function glowPass(t) {
+    const c = ctx;
+    c.globalCompositeOperation = 'lighter';
+    if (GP[2] > 0.02) {
+      c.save(); c.translate(540, GP[1] + 60); c.scale(380, 430);
+      const g = c.createRadialGradient(0, 0, 0, 0, 0, 2.2);
+      for (let s = 0; s <= 8; s++) { const r = 2.2 * s / 8; g.addColorStop(s / 8, 'rgba(89,140,255,' + (Math.exp(-r * r) * GP[2] * 0.16) + ')'); }
+      c.fillStyle = g; c.fillRect(-2.2, -2.2, 4.4, 4.4); c.restore();
+    }
+    g8c.clearRect(0, 0, g8.width, g8.height); g8c.globalCompositeOperation = 'source-over'; g8c.imageSmoothingEnabled = true; g8c.drawImage(main, 0, 0, g8.width, g8.height);
+    g3c.clearRect(0, 0, g3.width, g3.height); g3c.imageSmoothingEnabled = true; g3c.drawImage(main, 0, 0, g3.width, g3.height);
+    c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
+    c.globalAlpha = 0.6; c.drawImage(g8, 0, 0, W, VH);
+    c.globalAlpha = 0.30; c.drawImage(g3, 0, 0, W, VH);
+    c.globalAlpha = 1;
+    // vignette
+    c.globalCompositeOperation = 'multiply'; c.save(); c.translate(540, 800); c.scale(540, 1100);
+    const vg = c.createRadialGradient(0, 0, 0, 0, 0, 3);
+    const stops = [[0, 1], [0.35, 0.951], [0.7, 0.804], [1.0, 0.6], [1.4, 0.216], [3, 0.216]];
+    for (const [r, v] of stops) { const k = Math.round(clamp(v * 0.94, 0, 1) * 255); vg.addColorStop(r / 3, 'rgb(' + k + ',' + k + ',' + k + ')'); }
+    c.fillStyle = vg; c.fillRect(-3, -3, 6, 6); c.restore();
+    c.globalCompositeOperation = 'source-over';
+    const fade = clamp(t / 0.3, 0, 1) * clamp((DUR - t) / 0.45, 0, 1);
+    if (fade < 1) { c.fillStyle = 'rgba(3,3,4,' + (1 - fade) + ')'; c.fillRect(0, 0, W, VH); }
+  }
+  function frame(rt) {
+    clock = rt;
+    const t = rt < HOLD_AT ? rt : Math.max(HOLD_AT, rt - HOLD);
+    const c = render(t);
+    // bloom glow (gaussian shape) drawn before glow pass
+    const gl = sstep(8.4, 9.4, t) * (1 - sstep(9.4, 10.8, t)) + 0.35 * sstep(10.6, 11.8, t);
+    if (gl > 0.01) {
+      const col = t < 10.6 ? [1.0, 0.55, 0.3] : [1.0, 0.78, 0.4];
+      c.save(); c.globalCompositeOperation = 'lighter'; c.translate(540, 760); c.scale(200, 200);
+      const g = c.createRadialGradient(0, 0, 0, 0, 0, 2.6);
+      for (let s = 0; s <= 8; s++) { const r = 2.6 * s / 8; g.addColorStop(s / 8, 'rgba(' + Math.round(col[0] * 255) + ',' + Math.round(col[1] * 255) + ',' + Math.round(col[2] * 255) + ',' + (Math.exp(-r * r) * gl * 0.42) + ')'); }
+      c.fillStyle = g; c.fillRect(-2.6, -2.6, 5.2, 5.2); c.restore();
+    }
+    glowPass(t);
+  }
+
+  const API = { init, frame, W, H: VH, DUR: DUR + HOLD };
+  if (typeof module !== 'undefined' && module.exports) module.exports = API; else root.SnowGlobeAnim = API;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+(function () {
+  var canvas = document.getElementById('stage');
+  SnowGlobeAnim.init(canvas);
+  var start = performance.now();
+  canvas.addEventListener('pointerdown', function () { start = performance.now(); });
+  function loop(now) {
+    var t = ((now - start) / 1000) % SnowGlobeAnim.DUR;
+    SnowGlobeAnim.frame(t);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
